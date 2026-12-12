@@ -1,51 +1,114 @@
+"""Check which developer tools are installed (and their versions) and show key env vars.
+
+With no arguments, a default list of common tools is checked and the exit code is always 0.
+When you name tools (``env_checker.py git docker``), the exit code is 1 if any is missing,
+which makes it usable as a preflight check in other scripts.
+"""
+
+from __future__ import annotations
+
 import os
-import sys
-import shutil
 import platform
+import shutil
 import subprocess
+from collections.abc import Sequence
+from dataclasses import dataclass
 
-def check_command(cmd):
-    path = shutil.which(cmd)
-    if path:
-        try:
-            result = subprocess.run([cmd, '--version'], capture_output=True, text=True, timeout=5)
-            version = result.stdout.strip().split('\n')[0] or result.stderr.strip().split('\n')[0]
-            return True, version
-        except Exception:
-            return True, "(version unknown)"
-    return False, None
+from _common import EXIT_FAILURE, EXIT_OK, ensure_utf8_output, make_parser
+
+DEFAULT_TOOLS = (
+    "python",
+    "pip",
+    "git",
+    "node",
+    "npm",
+    "dotnet",
+    "java",
+    "docker",
+    "kubectl",
+    "az",
+    "aws",
+    "gcloud",
+    "terraform",
+    "code",
+    "curl",
+)
+VERSION_ARGS = {"java": ["-version"], "go": ["version"], "kubectl": ["version", "--client"]}
+DEFAULT_ENV_VARS = ("PATH", "HOME", "USERPROFILE", "JAVA_HOME", "DOTNET_ROOT", "VIRTUAL_ENV")
+MAX_VALUE_WIDTH = 60
 
 
-TOOLS = [
-    'python', 'python3', 'pip', 'node', 'npm', 'git',
-    'dotnet', 'java', 'docker', 'kubectl', 'terraform',
-    'aws', 'az', 'gcloud', 'code', 'vim', 'curl', 'wget'
-]
+@dataclass(frozen=True)
+class ToolStatus:
+    name: str
+    path: str | None
+    version: str | None
+
+    @property
+    def found(self) -> bool:
+        return self.path is not None
 
 
-if __name__ == '__main__':
-    print(f"System: {platform.system()} {platform.release()}")
-    print(f"Machine: {platform.machine()}")
+def check_tool(name: str, timeout: float = 5.0) -> ToolStatus:
+    """Find ``name`` on PATH and ask it for its version (first line of its output)."""
+    path = shutil.which(name)
+    if path is None:
+        return ToolStatus(name, None, None)
+    args = VERSION_ARGS.get(name, ["--version"])
+    try:
+        result = subprocess.run(  # the resolved path, never a shell
+            [path, *args], capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ToolStatus(name, path, None)
+    output = (result.stdout or "").strip() or (result.stderr or "").strip()
+    first_line = output.splitlines()[0].strip() if output else None
+    return ToolStatus(name, path, first_line)
+
+
+def shorten(value: str, width: int = MAX_VALUE_WIDTH) -> str:
+    return value if len(value) <= width else value[: width - 3] + "..."
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ensure_utf8_output()
+    parser = make_parser(__file__, __doc__ or "")
+    parser.add_argument("tools", nargs="*", help="tools to check (default: a common list)")
+    parser.add_argument(
+        "-e",
+        "--env",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="also show this environment variable; repeat for more",
+    )
+    args = parser.parse_args(argv)
+
+    print(f"System: {platform.system()} {platform.release()} ({platform.machine()})")
     print(f"Python: {platform.python_version()}")
-    print(f"User: {os.getenv('USER') or os.getenv('USERNAME')}")
     print()
 
-    custom_tools = sys.argv[1:] if len(sys.argv) > 1 else TOOLS
-
-    print("Tool Check:")
-    for tool in custom_tools:
-        found, version = check_command(tool)
-        if found:
-            print(f"  ✓ {tool:12s} — {version}")
+    tools = args.tools or list(DEFAULT_TOOLS)
+    print("Tools:")
+    statuses = [check_tool(tool) for tool in tools]
+    for status in statuses:
+        if status.found:
+            print(f"  ✓ {status.name:<10} {shorten(status.version or '(version unknown)')}")
         else:
-            print(f"  ✗ {tool:12s} — not found")
+            print(f"  ✗ {status.name:<10} not found")
 
-    print()
-    env_vars = ['PATH', 'HOME', 'JAVA_HOME', 'DOTNET_ROOT', 'GOPATH', 'NODE_ENV']
-    print("Key env vars:")
-    for var in env_vars:
-        val = os.environ.get(var)
-        if val:
-            if len(val) > 60:
-                val = val[:57] + "..."
-            print(f"  {var}: {val}")
+    print("\nEnvironment variables:")
+    for name in (*DEFAULT_ENV_VARS, *args.env):
+        value = os.environ.get(name)
+        if value is not None:
+            print(f"  {name}={shorten(value)}")
+
+    missing = [status.name for status in statuses if not status.found]
+    if args.tools and missing:
+        print(f"\nMissing: {', '.join(missing)}")
+        return EXIT_FAILURE
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

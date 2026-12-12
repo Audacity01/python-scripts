@@ -1,71 +1,132 @@
-import os
-import sys
+"""Print a folder as a tree with file sizes, then totals and the most common extensions.
 
-def print_tree(path, prefix='', max_depth=None, depth=0):
+Symlinks and Windows junctions are shown (``name -> target``) but never followed, so a link
+loop cannot recurse forever. Folders that cannot be read are marked and skipped. Like
+``tree -L``, the totals count what is shown.
+"""
+
+from __future__ import annotations
+
+import os
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from _common import EXIT_OK, ensure_utf8_output, fail, format_size, int_range, make_parser
+
+BRANCH, LAST, PIPE, SPACE = "├── ", "└── ", "│   ", "    "
+
+
+@dataclass
+class TreeStats:
+    directories: int = 0
+    files: int = 0
+    total_bytes: int = 0
+    extensions: Counter[str] = field(default_factory=Counter)
+
+
+def _link_target(entry: os.DirEntry[str]) -> str:
+    try:
+        target = os.readlink(entry.path)
+    except OSError:
+        return "?"
+    # Windows link targets can come back in the extended-length form \\?\C:\... or
+    # \\?\UNC\server\share; show the usual path instead.
+    if target.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + target[len("\\\\?\\UNC\\") :]
+    return target.removeprefix("\\\\?\\")
+
+
+def _walk(
+    directory: str,
+    prefix: str,
+    depth: int,
+    max_depth: int | None,
+    show_hidden: bool,
+    lines: list[str],
+    stats: TreeStats,
+) -> None:
     if max_depth is not None and depth >= max_depth:
         return
+    try:
+        with os.scandir(directory) as scan:
+            entries = [e for e in scan if show_hidden or not e.name.startswith(".")]
+    except PermissionError:
+        lines.append(f"{prefix}{LAST}[permission denied]")
+        return
+    except OSError as error:
+        lines.append(f"{prefix}{LAST}[cannot read: {error.strerror or error}]")
+        return
 
-    entries = sorted(os.listdir(path))
-    dirs = [e for e in entries if os.path.isdir(os.path.join(path, e)) and not e.startswith('.')]
-    files = [e for e in entries if os.path.isfile(os.path.join(path, e)) and not e.startswith('.')]
+    def is_link(entry: os.DirEntry[str]) -> bool:
+        return entry.is_symlink() or entry.is_junction()
 
-    all_items = dirs + files
-    for i, name in enumerate(all_items):
-        is_last = i == len(all_items) - 1
-        connector = '└── ' if is_last else '├── '
-        full_path = os.path.join(path, name)
-
-        if os.path.isdir(full_path):
-            print(f"{prefix}{connector}{name}/")
-            extension = '    ' if is_last else '│   '
-            print_tree(full_path, prefix + extension, max_depth, depth + 1)
+    folders: list[os.DirEntry[str]] = []
+    others: list[os.DirEntry[str]] = []
+    for entry in entries:
+        is_folder = not is_link(entry) and entry.is_dir(follow_symlinks=False)
+        (folders if is_folder else others).append(entry)
+    folder_names = {entry.name for entry in folders}
+    items = sorted(folders, key=lambda e: e.name.lower()) + sorted(
+        others, key=lambda e: e.name.lower()
+    )
+    for index, entry in enumerate(items):
+        last = index == len(items) - 1
+        connector = LAST if last else BRANCH
+        if is_link(entry):
+            stats.files += 1
+            lines.append(f"{prefix}{connector}{entry.name} -> {_link_target(entry)}")
+        elif entry.name in folder_names:
+            stats.directories += 1
+            lines.append(f"{prefix}{connector}{entry.name}/")
+            child_prefix = prefix + (SPACE if last else PIPE)
+            _walk(entry.path, child_prefix, depth + 1, max_depth, show_hidden, lines, stats)
         else:
-            size = os.path.getsize(full_path)
-            size_str = format_size(size)
-            print(f"{prefix}{connector}{name} ({size_str})")
-
-
-def format_size(bytes):
-    for unit in ['B', 'KB', 'MB', 'GB']:
-        if bytes < 1024:
-            return f"{bytes:.0f}{unit}" if unit == 'B' else f"{bytes:.1f}{unit}"
-        bytes /= 1024
-    return f"{bytes:.1f}TB"
-
-
-def count_stats(path):
-    total_files = 0
-    total_dirs = 0
-    total_size = 0
-    ext_count = {}
-
-    for root, dirs, files in os.walk(path):
-        dirs[:] = [d for d in dirs if not d.startswith('.')]
-        total_dirs += len(dirs)
-        for f in files:
-            if f.startswith('.'):
-                continue
-            total_files += 1
-            fp = os.path.join(root, f)
             try:
-                total_size += os.path.getsize(fp)
+                size = entry.stat(follow_symlinks=False).st_size
             except OSError:
-                pass
-            ext = os.path.splitext(f)[1].lower() or '(none)'
-            ext_count[ext] = ext_count.get(ext, 0) + 1
+                size = 0
+            stats.files += 1
+            stats.total_bytes += size
+            stats.extensions[Path(entry.name).suffix.lower() or "(none)"] += 1
+            lines.append(f"{prefix}{connector}{entry.name} ({format_size(size)})")
 
-    return total_files, total_dirs, total_size, ext_count
+
+def build_tree(
+    root: Path, max_depth: int | None = None, show_hidden: bool = False
+) -> tuple[list[str], TreeStats]:
+    """The tree as printable lines, plus totals for what the tree shows."""
+    lines = [f"{root.resolve().name or root.resolve()}/"]
+    stats = TreeStats()
+    _walk(str(root), "", 0, max_depth, show_hidden, lines, stats)
+    return lines, stats
 
 
-if __name__ == '__main__':
-    target = sys.argv[1] if len(sys.argv) > 1 else '.'
-    max_d = int(sys.argv[2]) if len(sys.argv) > 2 else None
+def main(argv: Sequence[str] | None = None) -> int:
+    ensure_utf8_output()
+    parser = make_parser(__file__, __doc__ or "")
+    parser.add_argument("folder", nargs="?", default=".", type=Path, help="default: .")
+    parser.add_argument(
+        "-L", "--max-depth", type=int_range(1, 1000), metavar="N", help="descend at most N levels"
+    )
+    parser.add_argument("-a", "--all", action="store_true", help="include hidden (dot) entries")
+    args = parser.parse_args(argv)
 
-    print(f"{os.path.basename(os.path.abspath(target))}/")
-    print_tree(target, max_depth=max_d)
+    if not args.folder.is_dir():
+        return fail(parser, f"not a directory: {args.folder}")
 
-    files, dirs, size, exts = count_stats(target)
-    print(f"\n{dirs} directories, {files} files, {format_size(size)} total")
-    if exts:
-        top = sorted(exts.items(), key=lambda x: -x[1])[:5]
-        print("Top extensions: " + ", ".join(f"{e}({c})" for e, c in top))
+    lines, stats = build_tree(args.folder, args.max_depth, args.all)
+    print("\n".join(lines))
+    print(
+        f"\n{stats.directories} directories, {stats.files} files, "
+        f"{format_size(stats.total_bytes)} total"
+    )
+    if stats.extensions:
+        top = ", ".join(f"{ext} ({count})" for ext, count in stats.extensions.most_common(5))
+        print(f"Top extensions: {top}")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

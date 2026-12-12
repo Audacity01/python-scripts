@@ -1,66 +1,108 @@
+"""Summarize a log file: entries per level, the latest errors, and lines it could not parse.
+
+Understands lines that start with a timestamp and a level, for example
+``2026-01-15 10:32:01 ERROR Payment failed``, ``2026-01-15T10:32:01.123 [WARN] Slow query``
+or ``2026-01-15 10:32:01,456 - INFO - Started``. The level must be one of TRACE, DEBUG, INFO,
+NOTICE, WARN/WARNING, ERR/ERROR, CRIT/CRITICAL or FATAL (any case); other lines count as
+unparsed. WARN is counted as WARNING, ERR as ERROR, and CRIT and FATAL as CRITICAL.
+"""
+
+from __future__ import annotations
+
 import re
-import sys
 from collections import Counter
-from datetime import datetime
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 
-LOG_PATTERN = re.compile(
-    r'(\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2})\s+(\w+)\s+(.*)'
+from _common import EXIT_OK, ensure_utf8_output, fail, int_range, make_parser, read_text
+
+# Longer names first, so that "WARNING" is not read as "WARN" followed by "ING".
+LEVEL_NAMES = "TRACE DEBUG INFO NOTICE WARNING WARN ERROR ERR CRITICAL CRIT FATAL".split()
+LOG_LINE = re.compile(
+    r"^(?P<timestamp>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)"
+    r"\s*(?:-\s*)?\[?(?P<level>" + "|".join(LEVEL_NAMES) + r")(?![A-Za-z])\]?"
+    r"\s*(?:-\s*|:\s*)?(?P<message>.*)$",
+    re.IGNORECASE,
 )
-
-def parse_log_file(filepath):
-    entries = []
-    with open(filepath) as f:
-        for line in f:
-            line = line.strip()
-            match = LOG_PATTERN.match(line)
-            if match:
-                timestamp_str, level, message = match.groups()
-                entries.append({
-                    'timestamp': timestamp_str,
-                    'level': level.upper(),
-                    'message': message
-                })
-    return entries
+LEVEL_ALIASES = {"WARN": "WARNING", "ERR": "ERROR", "FATAL": "CRITICAL", "CRIT": "CRITICAL"}
 
 
-def summarize(entries):
-    level_counts = Counter(e['level'] for e in entries)
-    print(f"Total entries: {len(entries)}")
-    print(f"Breakdown:")
-    for level, count in level_counts.most_common():
-        print(f"  {level}: {count}")
-
-    errors = [e for e in entries if e['level'] == 'ERROR']
-    if errors:
-        print(f"\nLast 5 errors:")
-        for e in errors[-5:]:
-            print(f"  [{e['timestamp']}] {e['message']}")
+@dataclass(frozen=True)
+class LogEntry:
+    line_number: int
+    timestamp: str
+    level: str
+    message: str
 
 
-def filter_by_level(entries, level):
-    return [e for e in entries if e['level'] == level.upper()]
+def parse_lines(lines: Iterable[str]) -> tuple[list[LogEntry], int]:
+    """Parsed entries plus the number of non-blank lines that did not match."""
+    entries: list[LogEntry] = []
+    unparsed = 0
+    for number, raw in enumerate(lines, start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        match = LOG_LINE.match(line)
+        if not match:
+            unparsed += 1
+            continue
+        level = match["level"].upper()
+        entries.append(
+            LogEntry(number, match["timestamp"], LEVEL_ALIASES.get(level, level), match["message"])
+        )
+    return entries, unparsed
 
 
-def filter_by_date(entries, date_str):
-    return [e for e in entries if e['timestamp'].startswith(date_str)]
+def filter_entries(
+    entries: Iterable[LogEntry], level: str | None = None, date: str | None = None
+) -> list[LogEntry]:
+    wanted = LEVEL_ALIASES.get(level.upper(), level.upper()) if level else None
+    return [
+        entry
+        for entry in entries
+        if (wanted is None or entry.level == wanted)
+        and (date is None or entry.timestamp.startswith(date))
+    ]
 
 
-if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        print("Usage: python log_parser.py <logfile> [--level ERROR] [--date 2024-01-15]")
-        sys.exit(1)
+def summarize(entries: Sequence[LogEntry], unparsed: int, last_errors: int) -> list[str]:
+    lines = [f"Entries: {len(entries)}" + (f" ({unparsed} unparsed lines)" if unparsed else "")]
+    for level, count in Counter(entry.level for entry in entries).most_common():
+        lines.append(f"  {level:<9} {count}")
+    errors = [entry for entry in entries if entry.level in ("ERROR", "CRITICAL")]
+    if errors and last_errors:
+        lines.append(f"\nLast {min(last_errors, len(errors))} error(s):")
+        for entry in errors[-last_errors:]:
+            lines.append(f"  line {entry.line_number} [{entry.timestamp}] {entry.message}")
+    return lines
 
-    filepath = sys.argv[1]
-    entries = parse_log_file(filepath)
 
-    if '--level' in sys.argv:
-        idx = sys.argv.index('--level')
-        level = sys.argv[idx + 1]
-        entries = filter_by_level(entries, level)
+def main(argv: Sequence[str] | None = None) -> int:
+    ensure_utf8_output()
+    parser = make_parser(__file__, __doc__ or "")
+    parser.add_argument("logfile", help="log file, or - for standard input")
+    parser.add_argument("-l", "--level", help="only count entries of this level")
+    parser.add_argument("-d", "--date", help="only count entries whose timestamp starts with this")
+    parser.add_argument(
+        "--errors",
+        type=int_range(0, 1000),
+        default=5,
+        metavar="N",
+        help="show the last N errors (default: 5)",
+    )
+    args = parser.parse_args(argv)
 
-    if '--date' in sys.argv:
-        idx = sys.argv.index('--date')
-        date = sys.argv[idx + 1]
-        entries = filter_by_date(entries, date)
+    try:
+        text = read_text(args.logfile)
+    except (OSError, UnicodeDecodeError) as error:
+        return fail(parser, f"cannot read {args.logfile}: {error}")
 
-    summarize(entries)
+    entries, unparsed = parse_lines(text.splitlines())
+    entries = filter_entries(entries, args.level, args.date)
+    print("\n".join(summarize(entries, unparsed, args.errors)))
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

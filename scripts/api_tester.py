@@ -1,74 +1,137 @@
-import urllib.request
+"""Send one HTTP request and show the status, timing, headers and (pretty-printed) body.
+
+A small curl-like helper for poking at JSON APIs. Only http:// and https:// URLs are
+accepted. Exit code 0 for a 1xx-3xx response, 1 for 4xx/5xx or a network error, and 2 for a
+usage error such as a non-http URL.
+"""
+
+from __future__ import annotations
+
+import argparse
 import json
-import sys
-import time
+from collections.abc import Sequence
 
-def make_request(url, method='GET', data=None, headers=None):
-    if headers is None:
-        headers = {'User-Agent': 'PythonApiTester/1.0'}
+from _common import (
+    EXIT_FAILURE,
+    EXIT_OK,
+    MAX_JSON_DEPTH,
+    FetchError,
+    HttpResponse,
+    JsonTooDeepError,
+    ensure_utf8_output,
+    fail,
+    fetch,
+    http_url,
+    int_range,
+    loads_json,
+    make_parser,
+    timeout_seconds,
+)
 
-    if data:
-        data = json.dumps(data).encode('utf-8')
-        headers['Content-Type'] = 'application/json'
+METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    start = time.time()
 
+def parse_header(value: str) -> tuple[str, str]:
+    """``"Name: value"`` -> ``("Name", "value")`` (argparse type)."""
+    name, sep, content = value.partition(":")
+    if not sep or not name.strip():
+        raise argparse.ArgumentTypeError(f"expected 'Name: value', got {value!r}")
+    return name.strip(), content.strip()
+
+
+def parse_json_body(value: str) -> bytes:
+    """Validate a JSON request body and return it encoded (argparse type)."""
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            elapsed = time.time() - start
-            body = resp.read().decode('utf-8', errors='ignore')
-            return {
-                'status': resp.status,
-                'headers': dict(resp.headers),
-                'body': body,
-                'time_ms': round(elapsed * 1000),
-                'size': len(body),
-            }
-    except urllib.error.HTTPError as e:
-        elapsed = time.time() - start
-        return {
-            'status': e.code,
-            'error': str(e.reason),
-            'time_ms': round(elapsed * 1000),
-        }
-    except Exception as e:
-        return {'error': str(e)}
+        loads_json(value)
+    except json.JSONDecodeError as error:
+        raise argparse.ArgumentTypeError(f"invalid JSON: {error}") from None
+    except JsonTooDeepError:
+        raise argparse.ArgumentTypeError(
+            f"JSON body is nested too deeply (limit: {MAX_JSON_DEPTH} levels)"
+        ) from None
+    return value.encode("utf-8")
 
 
-def print_response(result):
-    if 'error' in result and 'status' not in result:
-        print(f"ERROR: {result['error']}")
-        return
-
-    status = result.get('status', '?')
-    time_ms = result.get('time_ms', '?')
-    print(f"Status: {status}  |  Time: {time_ms}ms")
-
-    if 'size' in result:
-        print(f"Size: {result['size']} bytes")
-
-    if 'body' in result:
-        try:
-            parsed = json.loads(result['body'])
-            print(json.dumps(parsed, indent=2)[:2000])
-        except json.JSONDecodeError:
-            print(result['body'][:500])
+def format_body(response: HttpResponse, limit: int) -> str:
+    """Pretty-print JSON bodies; show other bodies as text. Cut at ``limit`` characters."""
+    text = response.text()
+    try:
+        # The server controls the nesting depth; loads_json() caps it, because indenting a
+        # deeply nested value takes memory quadratic in the depth.
+        text = json.dumps(loads_json(text), indent=2, ensure_ascii=False)
+    except (json.JSONDecodeError, JsonTooDeepError):
+        pass
+    if limit and len(text) > limit:
+        text = text[:limit] + f"\n... ({len(text) - limit} more characters; use --max-body 0)"
+    return text
 
 
-if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        print("Usage: python api_tester.py <url> [method] [json_data]")
-        print("Examples:")
-        print("  python api_tester.py https://httpbin.org/get")
-        print('  python api_tester.py https://httpbin.org/post POST \'{"key": "value"}\'')
-        sys.exit(1)
+def main(argv: Sequence[str] | None = None) -> int:
+    ensure_utf8_output()
+    parser = make_parser(
+        __file__,
+        __doc__ or "",
+        epilog="examples:\n"
+        "  python scripts/api_tester.py https://api.github.com/repos/python/cpython\n"
+        '  python scripts/api_tester.py -X POST -d \'{"name": "x"}\' https://httpbin.org/post',
+    )
+    parser.add_argument("url", type=http_url, help="http:// or https:// URL")
+    parser.add_argument(
+        "-X", "--method", default=None, type=str.upper, choices=METHODS, help="default: GET"
+    )
+    parser.add_argument(
+        "-d", "--data", type=parse_json_body, help="JSON request body (implies POST)"
+    )
+    parser.add_argument(
+        "-H",
+        "--header",
+        action="append",
+        type=parse_header,
+        default=[],
+        metavar="'NAME: VALUE'",
+        help="extra request header; repeat for more",
+    )
+    parser.add_argument(
+        "-i", "--include", action="store_true", help="also print the response headers"
+    )
+    parser.add_argument(
+        "--timeout", type=timeout_seconds, default=30.0, help="seconds to wait (default: 30)"
+    )
+    parser.add_argument(
+        "--max-body",
+        type=int_range(0, 10_000_000),
+        default=2000,
+        help="characters of body to print, 0 for all (default: 2000)",
+    )
+    args = parser.parse_args(argv)
 
-    url = sys.argv[1]
-    method = sys.argv[2].upper() if len(sys.argv) > 2 else 'GET'
-    data = json.loads(sys.argv[3]) if len(sys.argv) > 3 else None
+    method = args.method or ("POST" if args.data is not None else "GET")
+    headers = dict(args.header)
+    if args.data is not None:
+        headers.setdefault("Content-Type", "application/json")
 
-    print(f"{method} {url}")
-    print("-" * 50)
-    result = make_request(url, method, data)
-    print_response(result)
+    print(f"{method} {args.url}")
+    try:
+        response = fetch(
+            args.url, method=method, data=args.data, headers=headers, timeout=args.timeout
+        )
+    except FetchError as error:
+        return fail(parser, str(error))
+
+    print(
+        f"{response.status} {response.reason} | {response.elapsed_ms} ms | "
+        f"{len(response.body)} bytes" + (" (truncated)" if response.truncated else "")
+    )
+    if response.url != args.url:
+        print(f"Final URL: {response.url}")
+    if args.include:
+        for name, value in response.headers.items():
+            print(f"{name}: {value}")
+    if response.body:
+        print()
+        print(format_body(response, args.max_body))
+    return EXIT_OK if response.status < 400 else EXIT_FAILURE
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

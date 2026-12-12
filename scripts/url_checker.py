@@ -1,62 +1,116 @@
-import urllib.request
-import sys
-import time
+"""Check that URLs respond, in parallel, and report status codes and response times.
+
+Each URL gets a HEAD request; servers that answer HEAD with 405 or 501 are asked again
+with GET. A URL without a scheme gets ``https://``. Only http and https are allowed.
+Exit code 0 when every URL answers with 1xx-3xx, otherwise 1.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
 
-def check_url(url):
-    if not url.startswith('http'):
-        url = 'https://' + url
+from _common import (
+    EXIT_FAILURE,
+    EXIT_OK,
+    FetchError,
+    ensure_utf8_output,
+    fail,
+    fetch,
+    int_range,
+    make_parser,
+    timeout_seconds,
+)
 
-    start = time.time()
+HEAD_NOT_SUPPORTED = frozenset({405, 501})
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    url: str
+    ok: bool
+    status: int = 0
+    elapsed_ms: int = 0
+    method: str = "HEAD"
+    final_url: str | None = None
+    error: str | None = None
+
+
+def normalize_url(url: str) -> str:
+    url = url.strip()
+    return url if "://" in url else f"https://{url}"
+
+
+def check_url(url: str, timeout: float = 10.0) -> CheckResult:
+    url = normalize_url(url)
+    method = "HEAD"
     try:
-        req = urllib.request.Request(url, method='HEAD', headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            elapsed = round((time.time() - start) * 1000)
-            return {
-                'url': url,
-                'status': resp.status,
-                'ok': True,
-                'time_ms': elapsed,
-                'redirect': resp.url if resp.url != url else None,
-            }
-    except urllib.error.HTTPError as e:
-        elapsed = round((time.time() - start) * 1000)
-        return {'url': url, 'status': e.code, 'ok': False, 'time_ms': elapsed}
-    except Exception as e:
-        return {'url': url, 'status': 0, 'ok': False, 'error': str(e)}
+        response = fetch(url, method=method, timeout=timeout)
+        if response.status in HEAD_NOT_SUPPORTED:
+            method = "GET"
+            response = fetch(url, method=method, timeout=timeout, max_bytes=0)
+    except FetchError as error:
+        return CheckResult(url, ok=False, method=method, error=str(error))
+    return CheckResult(
+        url,
+        ok=response.ok,
+        status=response.status,
+        elapsed_ms=response.elapsed_ms,
+        method=method,
+        final_url=response.url if response.url != url else None,
+    )
 
 
-def check_urls_from_file(filepath):
-    with open(filepath) as f:
-        urls = [line.strip() for line in f if line.strip() and not line.startswith('#')]
-    return urls
+def read_url_file(path: Path) -> list[str]:
+    """One URL per line; blank lines and lines starting with # are skipped."""
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
 
 
-if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        print("Usage: python url_checker.py <url1> [url2] ...")
-        print("       python url_checker.py --file urls.txt")
-        sys.exit(1)
+def main(argv: Sequence[str] | None = None) -> int:
+    ensure_utf8_output()
+    parser = make_parser(__file__, __doc__ or "")
+    parser.add_argument("urls", nargs="*", help="URLs to check")
+    parser.add_argument("-f", "--file", type=Path, help="read URLs from a file, one per line")
+    parser.add_argument(
+        "--timeout", type=timeout_seconds, default=10.0, help="seconds per request (default: 10)"
+    )
+    parser.add_argument(
+        "-w", "--workers", type=int_range(1, 64), default=8, help="parallel requests (default: 8)"
+    )
+    args = parser.parse_args(argv)
 
-    if sys.argv[1] == '--file':
-        urls = check_urls_from_file(sys.argv[2])
-    else:
-        urls = sys.argv[1:]
+    urls: list[str] = list(args.urls)
+    if args.file:
+        try:
+            urls += read_url_file(args.file)
+        except (OSError, UnicodeDecodeError) as error:
+            return fail(parser, f"cannot read {args.file}: {error}")
+    if not urls:
+        parser.error("give at least one URL or --file")
 
-    print(f"Checking {len(urls)} URL(s)...\n")
+    print(f"Checking {len(urls)} URL(s)...")
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        results = list(pool.map(lambda u: check_url(u, args.timeout), urls))
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        results = list(pool.map(check_url, urls))
+    for result in results:
+        icon = "✓" if result.ok else "✗"
+        status = result.status or "---"
+        timing = f"{result.elapsed_ms} ms" if result.status else ""
+        print(f"  {icon} [{status}] {result.url}  {timing}".rstrip())
+        if result.method == "GET":
+            print("      (HEAD not allowed; checked with GET)")
+        if result.final_url:
+            print(f"      -> redirected to {result.final_url}")
+        if result.error:
+            print(f"      error: {result.error}")
 
-    for r in results:
-        status = r.get('status', '???')
-        icon = '✓' if r.get('ok') else '✗'
-        time_str = f"{r.get('time_ms', '?')}ms" if 'time_ms' in r else ''
-        print(f"  {icon} [{status}] {r['url']}  {time_str}")
-        if r.get('redirect'):
-            print(f"    -> redirected to {r['redirect']}")
-        if r.get('error'):
-            print(f"    error: {r['error']}")
+    reachable = sum(result.ok for result in results)
+    print(f"\n{reachable}/{len(results)} URL(s) OK")
+    return EXIT_OK if reachable == len(results) else EXIT_FAILURE
 
-    ok = sum(1 for r in results if r.get('ok'))
-    print(f"\n{ok}/{len(results)} URLs are reachable")
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,93 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-scripts"
+version = "1.0.0"
+description = "Stdlib-only Python command-line utilities, one self-contained script per task."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Vaibhav Joshi" }]
+requires-python = ">=3.12"
+# The scripts use the standard library only. Nothing here is needed to run them.
+dependencies = []
+classifiers = [
+  "Environment :: Console",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Topic :: Utilities",
+]
+
+[project.optional-dependencies]
+dev = [
+  "mypy==2.4.1",
+  "pip-audit==2.10.1",
+  "pytest==9.2.0",
+  "pytest-cov==7.1.0",
+  "ruff==0.17.7",
+]
+
+[project.urls]
+Repository = "https://github.com/Audacity01/python-scripts"
+Issues = "https://github.com/Audacity01/python-scripts/issues"
+
+[tool.setuptools]
+# The scripts run in place (`python scripts/<name>.py`), so the project installs no modules.
+# `pip install -e ".[dev]"` exists only to pull in the pinned dev tools.
+py-modules = []
+packages = []
+
+[tool.ruff]
+line-length = 100
+src = ["scripts", "tests"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, bugbear, pyupgrade, isort, and the flake8-bandit rules that matter for
+# small CLI tools (shell injection, unsafe URL schemes, weak randomness and hashes, eval, pickle).
+select = [
+  "E", "F", "W", "B", "UP", "I",
+  "S102", "S103", "S104", "S105", "S106", "S107", "S108", "S110", "S113",
+  "S301", "S307", "S310", "S311", "S324", "S501", "S506",
+  "S602", "S604", "S605", "S607", "S608",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert, bind localhost servers and open their own local URLs.
+"tests/**" = ["S101", "S104", "S108", "S310"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["_common"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["scripts", "tests"]
+mypy_path = "scripts"
+strict = true
+warn_unreachable = true
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+pythonpath = ["scripts"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+source = ["scripts"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = false
+exclude_also = [
+  "if __name__ == .__main__.:",
+  "raise NotImplementedError",
+]

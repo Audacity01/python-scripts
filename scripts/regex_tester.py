@@ -1,76 +1,125 @@
+"""Test a regular expression against some text and show every match and group.
+
+Exit codes follow grep: 0 if something matched, 1 if nothing matched, 2 if the pattern is
+invalid. Without TEXT, the text is read from standard input; use --interactive for a loop.
+"""
+
+from __future__ import annotations
+
 import re
-import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
-def test_pattern(pattern, text, flags=0):
-    results = {
-        'pattern': pattern,
-        'matches': [],
-        'groups': [],
-        'total': 0,
-    }
+from _common import (
+    EXIT_FAILURE,
+    EXIT_OK,
+    EXIT_USAGE,
+    ensure_utf8_output,
+    fail,
+    make_parser,
+    read_text,
+)
 
-    try:
-        compiled = re.compile(pattern, flags)
-    except re.error as e:
-        results['error'] = str(e)
-        return results
-
-    for match in compiled.finditer(text):
-        results['matches'].append({
-            'text': match.group(),
-            'start': match.start(),
-            'end': match.end(),
-            'groups': match.groups(),
-        })
-    results['total'] = len(results['matches'])
-    return results
+# re.compile() raises OverflowError for a repeat count such as a{99999999999} and RecursionError
+# for very deeply nested groups, not re.error.
+PATTERN_ERRORS = (re.error, OverflowError, RecursionError)
 
 
-def interactive_mode():
-    print("Regex Tester (type 'quit' to exit)")
-    print("-" * 40)
+@dataclass(frozen=True)
+class MatchInfo:
+    text: str
+    start: int
+    end: int
+    groups: tuple[tuple[str, str | None], ...] = ()  # (label, value); label "2" or "2 (name)"
 
+
+def find_matches(pattern: str, text: str, flags: int = 0) -> list[MatchInfo]:
+    """All non-overlapping matches. Raises one of PATTERN_ERRORS for an invalid pattern."""
+    compiled = re.compile(pattern, flags)
+    names = {index: name for name, index in compiled.groupindex.items()}
+
+    def label(index: int) -> str:
+        return f"{index} ({names[index]})" if index in names else str(index)
+
+    return [
+        MatchInfo(
+            m.group(),
+            m.start(),
+            m.end(),
+            tuple((label(i), value) for i, value in enumerate(m.groups(), start=1)),
+        )
+        for m in compiled.finditer(text)
+    ]
+
+
+def format_matches(matches: Sequence[MatchInfo]) -> list[str]:
+    if not matches:
+        return ["No matches."]
+    lines = [f"{len(matches)} match(es):"]
+    for number, match in enumerate(matches, start=1):
+        lines.append(f"  [{number}] {match.text!r} at {match.start}-{match.end}")
+        for label, value in match.groups:
+            lines.append(f"      group {label}: {value!r}")
+    return lines
+
+
+def interactive(flags: int, read: Callable[[str], str] = input) -> int:
+    print("Regex tester. Empty pattern or Ctrl+D to quit.")
     while True:
-        pattern = input("\nPattern: ").strip()
-        if pattern.lower() == 'quit':
-            break
-
-        text = input("Text: ").strip()
-        case_insensitive = input("Case insensitive? (y/n): ").strip().lower() == 'y'
-
-        flags = re.IGNORECASE if case_insensitive else 0
-        results = test_pattern(pattern, text, flags)
-
-        if 'error' in results:
-            print(f"Invalid regex: {results['error']}")
-            continue
-
-        if results['total'] == 0:
-            print("No matches found.")
-        else:
-            print(f"\n{results['total']} match(es) found:")
-            for i, m in enumerate(results['matches']):
-                print(f"  [{i+1}] '{m['text']}' at position {m['start']}-{m['end']}")
-                if m['groups']:
-                    for j, g in enumerate(m['groups']):
-                        print(f"       Group {j+1}: '{g}'")
+        try:
+            pattern = read("\nPattern: ")
+            if not pattern:
+                return EXIT_OK
+            text = read("Text:    ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return EXIT_OK
+        try:
+            print("\n".join(format_matches(find_matches(pattern, text, flags))))
+        except PATTERN_ERRORS as error:
+            print(f"Invalid pattern: {error}")
 
 
-if __name__ == '__main__':
-    if len(sys.argv) >= 3:
-        pattern = sys.argv[1]
-        text = sys.argv[2]
-        flags = re.IGNORECASE if '--ignore-case' in sys.argv else 0
-        results = test_pattern(pattern, text, flags)
+def main(argv: Sequence[str] | None = None) -> int:
+    ensure_utf8_output()
+    parser = make_parser(
+        __file__,
+        __doc__ or "",
+        epilog="example:\n"
+        r"  python scripts/regex_tester.py '(?P<user>\w+)@(?P<host>[\w.]+)' 'mail me@example.com'",
+    )
+    parser.add_argument("pattern", nargs="?", help="regular expression (Python syntax)")
+    parser.add_argument("text", nargs="?", help="text to search (default: standard input)")
+    parser.add_argument("-i", "--ignore-case", action="store_true")
+    parser.add_argument("-m", "--multiline", action="store_true", help="^ and $ match at lines")
+    parser.add_argument("-s", "--dotall", action="store_true", help=". also matches newlines")
+    parser.add_argument("-I", "--interactive", action="store_true", help="prompt in a loop")
+    args = parser.parse_args(argv)
 
-        if 'error' in results:
-            print(f"Error: {results['error']}")
-        elif results['total'] == 0:
-            print("No matches.")
-        else:
-            for m in results['matches']:
-                print(f"Match: '{m['text']}' [{m['start']}:{m['end']}]")
-                for j, g in enumerate(m['groups']):
-                    print(f"  Group {j+1}: '{g}'")
+    flags = (
+        (re.IGNORECASE if args.ignore_case else 0)
+        | (re.MULTILINE if args.multiline else 0)
+        | (re.DOTALL if args.dotall else 0)
+    )
+    if args.interactive:
+        return interactive(flags)
+    if args.pattern is None:
+        parser.error("a pattern is required (or use --interactive)")
+
+    if args.text is not None:
+        text = args.text
     else:
-        interactive_mode()
+        try:
+            text = read_text("-")
+        except UnicodeDecodeError as error:
+            return fail(parser, f"cannot read standard input: {error}")
+    try:
+        matches = find_matches(args.pattern, text, flags)
+    except PATTERN_ERRORS as error:
+        return fail(parser, f"invalid pattern: {error}", EXIT_USAGE)
+    print("\n".join(format_matches(matches)))
+    return EXIT_OK if matches else EXIT_FAILURE
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
