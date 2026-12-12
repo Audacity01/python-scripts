@@ -53,6 +53,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     for _ in range(args.count):
+        # Printing the generated password is this tool's purpose, not an accidental leak.
+        # codeql[py/clear-text-logging-sensitive-data]
         print(generate_password(args.length, use_symbols=not args.no_symbols))
     return EXIT_OK
 
